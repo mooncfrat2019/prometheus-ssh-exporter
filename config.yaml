@@ -1,0 +1,12 @@
+log_path: "/var/log/auth.log"
+listen_addr: ":9111"
+ignore_ips:
+  - "127.0.0.1"
+  - "192.168.1.1"
+ignore_users:
+  - 'test'
+
+# GeoIP конфигурация
+geoip_enabled: true
+geolite2_path: "/usr/share/GeoIP"  # Путь к базам данных
+cache_ttl: 3600  # TTL кэша в секундах (1 час)
