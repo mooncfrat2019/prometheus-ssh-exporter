@@ -25,6 +25,7 @@ type Config struct {
 	ListenAddr  string   `yaml:"listen_addr"`
 	IgnoreIPs   []string `yaml:"ignore_ips"`
 	IgnoreUsers []string `yaml:"ignore_users"`
+	LogFormat   string   `yaml:"log_format"` // systemd или syslog
 }
 
 // Prometheus метрики
@@ -42,7 +43,7 @@ type SSHMetrics struct {
 	sourceIPs       *prometheus.GaugeVec
 	ipLoginAttempts *prometheus.CounterVec
 
-	// Дополнительные полезные метрики
+	// Дополнительные метрики
 	activeConnections  prometheus.Gauge
 	connectionRate     prometheus.Gauge
 	uniqueAttackers24h prometheus.Gauge
@@ -64,16 +65,23 @@ var (
 	// Кэши и счетчики
 	uniqueUsers24h   = make(map[string]time.Time)
 	uniqueIPs24h     = make(map[string]time.Time)
-	passwordAttempts = make(map[string]map[string]int) // ip -> user -> attempts
+	passwordAttempts = make(map[string]map[string]int)
 	lastAttemptTime  = make(map[string]time.Time)
 
-	// Регулярные выражения для парсинга логов
-	authFailedRegex       = regexp.MustCompile(`sshd.*Failed (password|publickey) for (invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	authSuccessRegex      = regexp.MustCompile(`sshd.*Accepted (password|publickey) for (\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	invalidUserRegex      = regexp.MustCompile(`sshd.*Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	connectionOpenedRegex = regexp.MustCompile(`sshd.*pam_unix\(sshd:session\): session opened for user (\S+)`)
-	connectionClosedRegex = regexp.MustCompile(`sshd.*pam_unix\(sshd:session\): session closed for user (\S+)`)
-	protocolMismatchRegex = regexp.MustCompile(`sshd.*protocol version mismatch`)
+	// Регулярные выражения для парсинга логов с timestamp
+	// Новые регулярки для формата: 2025-12-12T11:58:16.007011+00:00 hostname sshd[pid]: ...
+	authFailedRegex       = regexp.MustCompile(`Failed password for (invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	authSuccessRegex      = regexp.MustCompile(`Accepted (password|publickey) for (\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	invalidUserRegex      = regexp.MustCompile(`Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	connectionClosedRegex = regexp.MustCompile(`Connection closed by (invalid user |authenticating user )?(\S+) (\d+\.\d+\.\d+\.\d+)`)
+	connectionOpenedRegex = regexp.MustCompile(`pam_unix\(sshd:session\): session opened for user (\S+)`)
+	sessionClosedRegex    = regexp.MustCompile(`pam_unix\(sshd:session\): session closed for user (\S+)`)
+	authFailureRegex      = regexp.MustCompile(`authentication failure.*rhost=(\d+\.\d+\.\d+\.\d+)`)
+
+	// Для systemd journal (ваш формат)
+	systemdAuthFailedRegex  = regexp.MustCompile(`sshd\[\d+\]: Failed password for (invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	systemdInvalidUserRegex = regexp.MustCompile(`sshd\[\d+\]: Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	systemdAuthSuccessRegex = regexp.MustCompile(`sshd\[\d+\]: Accepted (password|publickey) for (\S+) from (\d+\.\d+\.\d+\.\d+)`)
 
 	// Активные соединения
 	activeSessions = make(map[string]SSHSession)
@@ -93,7 +101,7 @@ func initMetrics() {
 				Name: "ssh_auth_attempts_total",
 				Help: "Total number of SSH authentication attempts",
 			},
-			[]string{"type", "status"}, // type: password/publickey, status: success/failed/invalid
+			[]string{"type", "status"},
 		),
 
 		// 2. Успешные подключения
@@ -138,7 +146,7 @@ func initMetrics() {
 				Name: "ssh_source_ips_24h",
 				Help: "Source IP addresses attempting connections in last 24 hours",
 			},
-			[]string{"ip_address", "type"}, // type: attacker/legitimate
+			[]string{"ip_address", "type"},
 		),
 
 		// 7. Попытки входа по IP
@@ -246,6 +254,9 @@ func loadConfig(filename string) error {
 	if config.ListenAddr == "" {
 		config.ListenAddr = ":9111"
 	}
+	if config.LogFormat == "" {
+		config.LogFormat = "systemd" // предполагаем systemd формат по умолчанию
+	}
 
 	return nil
 }
@@ -266,7 +277,6 @@ func shouldIgnore(ip, user string) bool {
 	return false
 }
 
-// Базовая классификация IP (без внешних сервисов)
 func classifyIP(ip string) string {
 	netIP := net.ParseIP(ip)
 	if netIP == nil {
@@ -281,108 +291,37 @@ func classifyIP(ip string) string {
 		return "private"
 	}
 
-	if netIP.IsUnspecified() {
-		return "unspecified"
-	}
-
-	if netIP.To4() == nil && netIP.To16() != nil {
-		return "ipv6"
-	}
-
 	return "public"
 }
 
-func cleanupOldEntries() {
-	mu.Lock()
-	defer mu.Unlock()
-
-	now := time.Now()
-	twentyFourHoursAgo := now.Add(-24 * time.Hour)
-
-	// Очищаем старые записи пользователей
-	for user, timestamp := range uniqueUsers24h {
-		if timestamp.Before(twentyFourHoursAgo) {
-			delete(uniqueUsers24h, user)
-			metrics.attemptedUsers.WithLabelValues(user).Set(0)
-		}
-	}
-
-	// Очищаем старые записи IP
-	for ip, timestamp := range uniqueIPs24h {
-		if timestamp.Before(twentyFourHoursAgo) {
-			delete(uniqueIPs24h, ip)
-			metrics.sourceIPs.WithLabelValues(ip, "attacker").Set(0)
-		}
-	}
-
-	// Обновляем счетчик уникальных атакеров
-	attackerCount := 0
-	for ip := range uniqueIPs24h {
-		if classifyIP(ip) == "public" {
-			attackerCount++
-		}
-	}
-	metrics.uniqueAttackers24h.Set(float64(attackerCount))
-}
-
-func detectRapidAttempts(ip string) {
+func parseSystemdLogLine(line string) {
 	mu.Lock()
 	defer mu.Unlock()
 
 	now := time.Now()
 
-	if lastTime, exists := lastAttemptTime[ip]; exists {
-		// Если менее чем за 10 секунд - считаем быстрой попыткой
-		if now.Sub(lastTime) < 10*time.Second {
-			metrics.rapidAttempts.WithLabelValues(ip).Inc()
-		}
+	// Ищем sshd сообщения
+	if !strings.Contains(line, "sshd[") {
+		return
 	}
 
-	lastAttemptTime[ip] = now
-}
-
-func detectPasswordSpraying(ip, username string) {
-	mu.Lock()
-	defer mu.Unlock()
-
-	if _, exists := passwordAttempts[ip]; !exists {
-		passwordAttempts[ip] = make(map[string]int)
-	}
-
-	passwordAttempts[ip][username]++
-
-	// Если с одного IP попробовали много разных пользователей
-	if len(passwordAttempts[ip]) > 3 {
-		metrics.passwordSpraying.WithLabelValues(ip).Inc()
-	}
-}
-
-func processLogLine(line string) {
-	mu.Lock()
-	defer mu.Unlock()
-
-	now := time.Now()
-
-	// 1. Неудачная аутентификация
-	if matches := authFailedRegex.FindStringSubmatch(line); matches != nil {
-		authMethod := matches[1] // password или publickey
-		isInvalidUser := matches[2] != ""
-		username := matches[3]
-		sourceIP := matches[4]
+	// 1. Неудачная аутентификация по паролю
+	if matches := systemdAuthFailedRegex.FindStringSubmatch(line); matches != nil {
+		isInvalidUser := matches[1] != ""
+		username := matches[2]
+		sourceIP := matches[3]
 
 		if shouldIgnore(sourceIP, username) {
 			return
 		}
 
-		// Классификация IP
-		ipType := classifyIP(sourceIP)
-
-		// Обновляем уникальные пользователи (24 часа)
+		// Обновляем уникальные пользователи
 		uniqueUsers24h[username] = now
 		metrics.attemptedUsers.WithLabelValues(username).Set(1)
 
-		// Обновляем уникальные IP (24 часа)
+		// Обновляем уникальные IP
 		uniqueIPs24h[sourceIP] = now
+		ipType := classifyIP(sourceIP)
 		ipCategory := "attacker"
 		if ipType == "private" || ipType == "loopback" {
 			ipCategory = "legitimate"
@@ -395,23 +334,33 @@ func processLogLine(line string) {
 			status = "invalid_user"
 		}
 
-		metrics.authAttempts.WithLabelValues(authMethod, status).Inc()
-		metrics.failedLogins.WithLabelValues(username, sourceIP, authMethod).Inc()
+		metrics.authAttempts.WithLabelValues("password", status).Inc()
+		metrics.failedLogins.WithLabelValues(username, sourceIP, "password").Inc()
 		metrics.userLoginAttempts.WithLabelValues(username).Inc()
 		metrics.ipLoginAttempts.WithLabelValues(sourceIP).Inc()
-
-		// Время последней неудачной попытки
 		metrics.lastFailedAttempt.WithLabelValues(sourceIP).Set(float64(now.Unix()))
-
-		// Детекция аномалий
-		go detectRapidAttempts(sourceIP)
-		go detectPasswordSpraying(sourceIP, username)
 
 		return
 	}
 
-	// 2. Успешная аутентификация
-	if matches := authSuccessRegex.FindStringSubmatch(line); matches != nil {
+	// 2. Неверный пользователь
+	if matches := systemdInvalidUserRegex.FindStringSubmatch(line); matches != nil {
+		username := matches[1]
+		sourceIP := matches[2]
+
+		if shouldIgnore(sourceIP, username) {
+			return
+		}
+
+		uniqueUsers24h[username] = now
+		metrics.attemptedUsers.WithLabelValues(username).Set(1)
+		metrics.authAttempts.WithLabelValues("password", "invalid_user").Inc()
+
+		return
+	}
+
+	// 3. Успешная аутентификация
+	if matches := systemdAuthSuccessRegex.FindStringSubmatch(line); matches != nil {
 		authMethod := matches[1]
 		username := matches[2]
 		sourceIP := matches[3]
@@ -437,8 +386,24 @@ func processLogLine(line string) {
 		return
 	}
 
-	// 4. Закрытие сессии
+	// 4. Закрытие соединения
 	if matches := connectionClosedRegex.FindStringSubmatch(line); matches != nil {
+		// matches[1] может быть "invalid user " или "authenticating user "
+		username := matches[2]
+		sourceIP := matches[3]
+
+		// Уменьшаем счетчик активных соединений
+		sessionKey := fmt.Sprintf("%s@%s", username, sourceIP)
+		if _, exists := activeSessions[sessionKey]; exists {
+			delete(activeSessions, sessionKey)
+			metrics.activeConnections.Dec()
+		}
+
+		return
+	}
+
+	// 6. Закрытие сессии (PAM)
+	if matches := sessionClosedRegex.FindStringSubmatch(line); matches != nil {
 		username := matches[1]
 
 		// Уменьшаем счетчик активных соединений
@@ -453,44 +418,87 @@ func processLogLine(line string) {
 		return
 	}
 
-	// 5. Несоответствие версии протокола
-	if protocolMismatchRegex.MatchString(line) {
-		metrics.authAttempts.WithLabelValues("protocol", "mismatch").Inc()
-		return
-	}
+	// 7. Authentication failure (общий)
+	if matches := authFailureRegex.FindStringSubmatch(line); matches != nil {
+		sourceIP := matches[1]
 
-	// 6. Неверный пользователь
-	if matches := invalidUserRegex.FindStringSubmatch(line); matches != nil {
-		username := matches[1]
-		sourceIP := matches[2]
-
-		if shouldIgnore(sourceIP, username) {
-			return
-		}
-
-		uniqueUsers24h[username] = now
-		metrics.attemptedUsers.WithLabelValues(username).Set(1)
-		metrics.authAttempts.WithLabelValues("password", "invalid_user").Inc()
+		// Увеличиваем общий счетчик неудачных попыток
+		metrics.authAttempts.WithLabelValues("unknown", "failed").Inc()
+		metrics.ipLoginAttempts.WithLabelValues(sourceIP).Inc()
 
 		return
 	}
 }
 
+func cleanupOldEntries() {
+	mu.Lock()
+	defer mu.Unlock()
+
+	now := time.Now()
+	twentyFourHoursAgo := now.Add(-24 * time.Hour)
+
+	// Очищаем старые записи пользователей
+	for user, timestamp := range uniqueUsers24h {
+		if timestamp.Before(twentyFourHoursAgo) {
+			delete(uniqueUsers24h, user)
+			metrics.attemptedUsers.WithLabelValues(user).Set(0)
+		}
+	}
+
+	// Очищаем старые записи IP
+	for ip, timestamp := range uniqueIPs24h {
+		if timestamp.Before(twentyFourHoursAgo) {
+			delete(uniqueIPs24h, ip)
+			metrics.sourceIPs.DeleteLabelValues(ip, "attacker")
+			metrics.sourceIPs.DeleteLabelValues(ip, "legitimate")
+		}
+	}
+
+	// Обновляем счетчик уникальных атакеров
+	attackerCount := 0
+	for ip := range uniqueIPs24h {
+		if classifyIP(ip) == "public" {
+			attackerCount++
+		}
+	}
+	metrics.uniqueAttackers24h.Set(float64(attackerCount))
+}
+
 func tailLogFile(ctx context.Context, filepath string) error {
+	log.Printf("Starting to monitor log file: %s", filepath)
+
 	file, err := os.Open(filepath)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to open log file: %v", err)
 	}
 	defer file.Close()
 
 	// Перемещаемся в конец файла
 	_, err = file.Seek(0, 2)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to seek to end of file: %v", err)
 	}
 
 	scanner := bufio.NewScanner(file)
 	var attemptsLastMinute int
+	rateTicker := time.NewTicker(60 * time.Second)
+
+	defer rateTicker.Stop()
+
+	// Горутина для обновления скорости подключений
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-rateTicker.C:
+				mu.Lock()
+				metrics.connectionRate.Set(float64(attemptsLastMinute))
+				attemptsLastMinute = 0
+				mu.Unlock()
+			}
+		}
+	}()
 
 	for {
 		select {
@@ -499,34 +507,34 @@ func tailLogFile(ctx context.Context, filepath string) error {
 		default:
 			if scanner.Scan() {
 				line := scanner.Text()
-				if strings.Contains(line, "sshd") {
-					processLogLine(line)
-					attemptsLastMinute++
-				}
+				parseSystemdLogLine(line)
+				attemptsLastMinute++
 			} else {
-				// Если достигнут конец файла, ждем и проверяем снова
-				time.Sleep(100 * time.Millisecond)
-
-				// Обновляем скорость подключений каждую минуту
-				go func() {
-					time.Sleep(60 * time.Second)
-					mu.Lock()
-					metrics.connectionRate.Set(float64(attemptsLastMinute))
-					attemptsLastMinute = 0
-					mu.Unlock()
-				}()
+				// Если достигнут конец файла, ждем
+				time.Sleep(500 * time.Millisecond)
 
 				// Проверяем, не был ли файл переименован/удален
 				if _, err := os.Stat(filepath); os.IsNotExist(err) {
+					log.Printf("Log file %s was removed, trying to reopen", filepath)
 					file.Close()
+
 					// Пытаемся переоткрыть файл
-					for i := 0; i < 10; i++ {
+					for i := 0; i < 30; i++ {
+						time.Sleep(2 * time.Second)
 						if newFile, err := os.Open(filepath); err == nil {
 							file = newFile
 							scanner = bufio.NewScanner(file)
+							log.Printf("Successfully reopened log file")
 							break
 						}
-						time.Sleep(1 * time.Second)
+						log.Printf("Failed to reopen log file, attempt %d/30", i+1)
+					}
+				} else if err := scanner.Err(); err != nil {
+					log.Printf("Scanner error: %v, reopening file", err)
+					file.Close()
+					if newFile, err := os.Open(filepath); err == nil {
+						file = newFile
+						scanner = bufio.NewScanner(file)
 					}
 				}
 			}
@@ -554,6 +562,11 @@ func main() {
 		log.Printf("Warning: Could not load config file: %v. Using defaults.", err)
 	}
 
+	log.Printf("Starting SSH Monitor")
+	log.Printf("Log file: %s", config.LogPath)
+	log.Printf("Listen address: %s", config.ListenAddr)
+	log.Printf("Log format: %s", config.LogFormat)
+
 	// Инициализация метрик
 	initMetrics()
 
@@ -576,7 +589,8 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
 	})
-	http.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
+
+	http.HandleFunc("/debug", func(w http.ResponseWriter, r *http.Request) {
 		mu.RLock()
 		defer mu.RUnlock()
 
@@ -590,10 +604,7 @@ func main() {
 		json.NewEncoder(w).Encode(stats)
 	})
 
-	log.Printf("Starting SSH metrics exporter on %s", config.ListenAddr)
-	log.Printf("Monitoring log file: %s", config.LogPath)
-	log.Printf("Ignoring IPs: %v", config.IgnoreIPs)
-	log.Printf("Ignoring users: %v", config.IgnoreUsers)
+	log.Printf("Starting HTTP server on %s", config.ListenAddr)
 
 	if err := http.ListenAndServe(config.ListenAddr, nil); err != nil {
 		log.Fatalf("Failed to start HTTP server: %v", err)
