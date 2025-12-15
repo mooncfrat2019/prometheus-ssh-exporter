@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -16,534 +15,307 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"gopkg.in/yaml.v3"
 )
-
-// Конфигурация приложения
-type Config struct {
-	LogPath     string   `yaml:"log_path"`
-	ListenAddr  string   `yaml:"listen_addr"`
-	IgnoreIPs   []string `yaml:"ignore_ips"`
-	IgnoreUsers []string `yaml:"ignore_users"`
-	LogFormat   string   `yaml:"log_format"` // systemd или syslog
-}
-
-// Prometheus метрики
-type SSHMetrics struct {
-	// Основные метрики
-	authAttempts     *prometheus.CounterVec
-	successfulLogins *prometheus.CounterVec
-	failedLogins     *prometheus.CounterVec
-
-	// Метрики по пользователям
-	attemptedUsers    *prometheus.GaugeVec
-	userLoginAttempts *prometheus.CounterVec
-
-	// Метрики по IP
-	sourceIPs       *prometheus.GaugeVec
-	ipLoginAttempts *prometheus.CounterVec
-
-	// Дополнительные метрики
-	activeConnections  prometheus.Gauge
-	connectionRate     prometheus.Gauge
-	uniqueAttackers24h prometheus.Gauge
-
-	// Метрики времени
-	lastFailedAttempt  *prometheus.GaugeVec
-	lastSuccessAttempt *prometheus.GaugeVec
-
-	// Метрики для аномалий
-	rapidAttempts    *prometheus.CounterVec
-	passwordSpraying *prometheus.CounterVec
-}
 
 var (
-	config  Config
-	metrics SSHMetrics
-	mu      sync.RWMutex
+	// === ОСНОВНЫЕ МЕТРИКИ ===
 
-	// Кэши и счетчики
-	uniqueUsers24h   = make(map[string]time.Time)
-	uniqueIPs24h     = make(map[string]time.Time)
-	passwordAttempts = make(map[string]map[string]int)
-	lastAttemptTime  = make(map[string]time.Time)
+	// 1. Пользователи под которыми пытаются подключиться
+	sshAttemptedUsers = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "ssh_attempted_users",
+			Help: "Users who attempted to log in",
+		},
+		[]string{"username"},
+	)
 
-	// Регулярные выражения для парсинга логов с timestamp
-	// Новые регулярки для формата: 2025-12-12T11:58:16.007011+00:00 hostname sshd[pid]: ...
-	authFailedRegex       = regexp.MustCompile(`Failed password for (invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	authSuccessRegex      = regexp.MustCompile(`Accepted (password|publickey) for (\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	invalidUserRegex      = regexp.MustCompile(`Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	connectionClosedRegex = regexp.MustCompile(`Connection closed by (invalid user |authenticating user )?(\S+) (\d+\.\d+\.\d+\.\d+)`)
-	connectionOpenedRegex = regexp.MustCompile(`pam_unix\(sshd:session\): session opened for user (\S+)`)
-	sessionClosedRegex    = regexp.MustCompile(`pam_unix\(sshd:session\): session closed for user (\S+)`)
-	authFailureRegex      = regexp.MustCompile(`authentication failure.*rhost=(\d+\.\d+\.\d+\.\d+)`)
+	// 2. Попытки подключений (общее количество)
+	sshAuthAttempts = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ssh_auth_attempts_total",
+			Help: "Total number of SSH authentication attempts",
+		},
+		[]string{"username", "status", "source_ip"},
+	)
 
-	// Для systemd journal (ваш формат)
-	systemdAuthFailedRegex  = regexp.MustCompile(`sshd\[\d+\]: Failed password for (invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	systemdInvalidUserRegex = regexp.MustCompile(`sshd\[\d+\]: Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)`)
-	systemdAuthSuccessRegex = regexp.MustCompile(`sshd\[\d+\]: Accepted (password|publickey) for (\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	// 3. IP адреса источников
+	sshSourceIPs = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "ssh_source_ips",
+			Help: "Source IP addresses attempting connections",
+		},
+		[]string{"ip_address"},
+	)
+
+	// 4. Успешные подключения
+	sshSuccessfulLogins = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ssh_successful_logins_total",
+			Help: "Total number of successful SSH logins",
+		},
+		[]string{"username", "source_ip"},
+	)
+
+	// 5. Неудачные подключения
+	sshFailedLogins = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "ssh_failed_logins_total",
+			Help: "Total number of failed SSH logins",
+		},
+		[]string{"username", "source_ip"},
+	)
+
+	// === ДОПОЛНИТЕЛЬНЫЕ МЕТРИКИ ===
 
 	// Активные соединения
-	activeSessions = make(map[string]SSHSession)
+	sshActiveConnections = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "ssh_active_connections",
+			Help: "Number of currently active SSH connections",
+		},
+	)
+
+	// Скорость подключений
+	sshConnectionsPerMinute = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "ssh_connections_per_minute",
+			Help: "SSH connection attempts per minute",
+		},
+	)
+
+	// Уникальные атакующие IP
+	sshUniqueAttackers = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "ssh_unique_attackers",
+			Help: "Number of unique attacking IP addresses",
+		},
+	)
+
+	// Регулярные выражения (исправленные!)
+	failedPasswordRegex   = regexp.MustCompile(`Failed password for (invalid user )?(\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	invalidUserRegex      = regexp.MustCompile(`Invalid user (\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	acceptedAuthRegex     = regexp.MustCompile(`Accepted (password|publickey) for (\S+) from (\d+\.\d+\.\d+\.\d+)`)
+	connectionClosedRegex = regexp.MustCompile(`Connection closed by (invalid user |authenticating user )?(\S+) (\d+\.\d+\.\d+\.\d+)`)
+
+	mu                    sync.Mutex
+	connectionsThisMinute int
+	uniqueIPs             = make(map[string]bool)
+	uniqueUsers           = make(map[string]bool)
 )
 
-type SSHSession struct {
-	Username  string
-	SourceIP  string
-	StartTime time.Time
+func init() {
+	// Регистрируем все метрики
+	prometheus.MustRegister(sshAttemptedUsers)
+	prometheus.MustRegister(sshAuthAttempts)
+	prometheus.MustRegister(sshSourceIPs)
+	prometheus.MustRegister(sshSuccessfulLogins)
+	prometheus.MustRegister(sshFailedLogins)
+	prometheus.MustRegister(sshActiveConnections)
+	prometheus.MustRegister(sshConnectionsPerMinute)
+	prometheus.MustRegister(sshUniqueAttackers)
 }
 
-func initMetrics() {
-	metrics = SSHMetrics{
-		// 1. Общие попытки аутентификации
-		authAttempts: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_auth_attempts_total",
-				Help: "Total number of SSH authentication attempts",
-			},
-			[]string{"type", "status"},
-		),
-
-		// 2. Успешные подключения
-		successfulLogins: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_successful_logins_total",
-				Help: "Total number of successful SSH logins",
-			},
-			[]string{"username", "source_ip", "method"},
-		),
-
-		// 3. Неудачные подключения
-		failedLogins: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_failed_logins_total",
-				Help: "Total number of failed SSH logins",
-			},
-			[]string{"username", "source_ip", "method"},
-		),
-
-		// 4. Уникальные пользователи (за последние 24 часа)
-		attemptedUsers: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "ssh_unique_users_24h",
-				Help: "Number of unique usernames attempted in last 24 hours",
-			},
-			[]string{"username"},
-		),
-
-		// 5. Попытки входа по пользователям
-		userLoginAttempts: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_user_login_attempts_total",
-				Help: "Login attempts per username",
-			},
-			[]string{"username"},
-		),
-
-		// 6. IP адреса источников
-		sourceIPs: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "ssh_source_ips_24h",
-				Help: "Source IP addresses attempting connections in last 24 hours",
-			},
-			[]string{"ip_address", "type"},
-		),
-
-		// 7. Попытки входа по IP
-		ipLoginAttempts: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_ip_login_attempts_total",
-				Help: "Login attempts per source IP",
-			},
-			[]string{"ip_address"},
-		),
-
-		// 8. Активные соединения
-		activeConnections: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "ssh_active_connections",
-				Help: "Number of currently active SSH connections",
-			},
-		),
-
-		// 9. Скорость подключений (последняя минута)
-		connectionRate: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "ssh_connection_attempts_per_minute",
-				Help: "SSH connection attempts per minute",
-			},
-		),
-
-		// 10. Уникальные атакующие IP (24 часа)
-		uniqueAttackers24h: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "ssh_unique_attackers_24h",
-				Help: "Number of unique attacking IP addresses in last 24 hours",
-			},
-		),
-
-		// 11. Время последней неудачной попытки
-		lastFailedAttempt: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "ssh_last_failed_attempt_timestamp",
-				Help: "Unix timestamp of last failed login attempt",
-			},
-			[]string{"ip_address"},
-		),
-
-		// 12. Время последней успешной попытки
-		lastSuccessAttempt: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{
-				Name: "ssh_last_success_attempt_timestamp",
-				Help: "Unix timestamp of last successful login",
-			},
-			[]string{"username"},
-		),
-
-		// 13. Быстрые/подозрительные попытки
-		rapidAttempts: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_rapid_attempts_total",
-				Help: "Rapid SSH attempts (more than 5 per minute from single IP)",
-			},
-			[]string{"ip_address"},
-		),
-
-		// 14. Password spraying detection
-		passwordSpraying: prometheus.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "ssh_password_spraying_attempts_total",
-				Help: "Password spraying attempts (multiple users from same IP)",
-			},
-			[]string{"ip_address"},
-		),
-	}
-
-	// Регистрация всех метрик
-	prometheus.MustRegister(metrics.authAttempts)
-	prometheus.MustRegister(metrics.successfulLogins)
-	prometheus.MustRegister(metrics.failedLogins)
-	prometheus.MustRegister(metrics.attemptedUsers)
-	prometheus.MustRegister(metrics.userLoginAttempts)
-	prometheus.MustRegister(metrics.sourceIPs)
-	prometheus.MustRegister(metrics.ipLoginAttempts)
-	prometheus.MustRegister(metrics.activeConnections)
-	prometheus.MustRegister(metrics.connectionRate)
-	prometheus.MustRegister(metrics.uniqueAttackers24h)
-	prometheus.MustRegister(metrics.lastFailedAttempt)
-	prometheus.MustRegister(metrics.lastSuccessAttempt)
-	prometheus.MustRegister(metrics.rapidAttempts)
-	prometheus.MustRegister(metrics.passwordSpraying)
-}
-
-func loadConfig(filename string) error {
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		return err
-	}
-
-	err = yaml.Unmarshal(data, &config)
-	if err != nil {
-		return err
-	}
-
-	// Значения по умолчанию
-	if config.LogPath == "" {
-		config.LogPath = "/var/log/auth.log"
-	}
-	if config.ListenAddr == "" {
-		config.ListenAddr = ":9111"
-	}
-	if config.LogFormat == "" {
-		config.LogFormat = "systemd" // предполагаем systemd формат по умолчанию
-	}
-
-	return nil
-}
-
-func shouldIgnore(ip, user string) bool {
-	for _, ignoreIP := range config.IgnoreIPs {
-		if ip == ignoreIP {
-			return true
-		}
-	}
-
-	for _, ignoreUser := range config.IgnoreUsers {
-		if user == ignoreUser {
-			return true
-		}
-	}
-
-	return false
-}
-
-func classifyIP(ip string) string {
+// Функция для проверки, является ли IP частным
+func isPrivateIP(ip string) bool {
 	netIP := net.ParseIP(ip)
 	if netIP == nil {
-		return "invalid"
+		return false
 	}
-
-	if netIP.IsLoopback() {
-		return "loopback"
-	}
-
-	if netIP.IsPrivate() {
-		return "private"
-	}
-
-	return "public"
+	return netIP.IsPrivate() || netIP.IsLoopback()
 }
 
-func parseSystemdLogLine(line string) {
-	mu.Lock()
-	defer mu.Unlock()
-
-	now := time.Now()
-
-	// Ищем sshd сообщения
+func processLogLine(line string) {
+	// Проверяем, что это SSH сообщение
 	if !strings.Contains(line, "sshd[") {
 		return
 	}
 
-	// 1. Неудачная аутентификация по паролю
-	if matches := systemdAuthFailedRegex.FindStringSubmatch(line); matches != nil {
+	log.Printf("DEBUG: Processing SSH line: %s", line)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	connectionsThisMinute++
+
+	// 1. Неудачная аутентификация
+	if matches := failedPasswordRegex.FindStringSubmatch(line); matches != nil {
 		isInvalidUser := matches[1] != ""
 		username := matches[2]
 		sourceIP := matches[3]
 
-		if shouldIgnore(sourceIP, username) {
-			return
-		}
+		fmt.Printf("✓ DETECTED: Failed password - User: %s, IP: %s, Invalid: %v\n",
+			username, sourceIP, isInvalidUser)
 
-		// Обновляем уникальные пользователи
-		uniqueUsers24h[username] = now
-		metrics.attemptedUsers.WithLabelValues(username).Set(1)
-
-		// Обновляем уникальные IP
-		uniqueIPs24h[sourceIP] = now
-		ipType := classifyIP(sourceIP)
-		ipCategory := "attacker"
-		if ipType == "private" || ipType == "loopback" {
-			ipCategory = "legitimate"
-		}
-		metrics.sourceIPs.WithLabelValues(sourceIP, ipCategory).Set(1)
-
-		// Обновляем счетчики
+		// Обновляем метрики
 		status := "failed"
 		if isInvalidUser {
 			status = "invalid_user"
 		}
 
-		metrics.authAttempts.WithLabelValues("password", status).Inc()
-		metrics.failedLogins.WithLabelValues(username, sourceIP, "password").Inc()
-		metrics.userLoginAttempts.WithLabelValues(username).Inc()
-		metrics.ipLoginAttempts.WithLabelValues(sourceIP).Inc()
-		metrics.lastFailedAttempt.WithLabelValues(sourceIP).Set(float64(now.Unix()))
+		sshAuthAttempts.WithLabelValues(username, status, sourceIP).Inc()
+		sshFailedLogins.WithLabelValues(username, sourceIP).Inc()
+		sshAttemptedUsers.WithLabelValues(username).Set(1)
+		sshSourceIPs.WithLabelValues(sourceIP).Set(1)
+
+		// Отслеживаем уникальные IP и пользователей
+		uniqueUsers[username] = true
+		uniqueIPs[sourceIP] = true
+
+		// Считаем только публичные IP как атакующие
+		if !isPrivateIP(sourceIP) {
+			sshUniqueAttackers.Set(float64(len(uniqueIPs)))
+		}
 
 		return
 	}
 
 	// 2. Неверный пользователь
-	if matches := systemdInvalidUserRegex.FindStringSubmatch(line); matches != nil {
+	if matches := invalidUserRegex.FindStringSubmatch(line); matches != nil {
 		username := matches[1]
 		sourceIP := matches[2]
 
-		if shouldIgnore(sourceIP, username) {
-			return
-		}
+		fmt.Printf("✓ DETECTED: Invalid user - User: %s, IP: %s\n", username, sourceIP)
 
-		uniqueUsers24h[username] = now
-		metrics.attemptedUsers.WithLabelValues(username).Set(1)
-		metrics.authAttempts.WithLabelValues("password", "invalid_user").Inc()
+		sshAuthAttempts.WithLabelValues(username, "invalid_user", sourceIP).Inc()
+		sshFailedLogins.WithLabelValues(username, sourceIP).Inc()
+		sshAttemptedUsers.WithLabelValues(username).Set(1)
+		sshSourceIPs.WithLabelValues(sourceIP).Set(1)
+
+		uniqueUsers[username] = true
+		uniqueIPs[sourceIP] = true
+
+		if !isPrivateIP(sourceIP) {
+			sshUniqueAttackers.Set(float64(len(uniqueIPs)))
+		}
 
 		return
 	}
 
 	// 3. Успешная аутентификация
-	if matches := systemdAuthSuccessRegex.FindStringSubmatch(line); matches != nil {
+	if matches := acceptedAuthRegex.FindStringSubmatch(line); matches != nil {
 		authMethod := matches[1]
 		username := matches[2]
 		sourceIP := matches[3]
 
-		if shouldIgnore(sourceIP, username) {
-			return
-		}
+		fmt.Printf("✓ DETECTED: Successful login - User: %s, IP: %s, Method: %s\n",
+			username, sourceIP, authMethod)
 
-		metrics.authAttempts.WithLabelValues(authMethod, "success").Inc()
-		metrics.successfulLogins.WithLabelValues(username, sourceIP, authMethod).Inc()
-		metrics.lastSuccessAttempt.WithLabelValues(username).Set(float64(now.Unix()))
-
-		// Создаем запись об активной сессии
-		sessionKey := fmt.Sprintf("%s@%s", username, sourceIP)
-		activeSessions[sessionKey] = SSHSession{
-			Username:  username,
-			SourceIP:  sourceIP,
-			StartTime: now,
-		}
-
-		metrics.activeConnections.Inc()
+		sshAuthAttempts.WithLabelValues(username, "success", sourceIP).Inc()
+		sshSuccessfulLogins.WithLabelValues(username, sourceIP).Inc()
+		sshActiveConnections.Inc()
 
 		return
 	}
 
 	// 4. Закрытие соединения
 	if matches := connectionClosedRegex.FindStringSubmatch(line); matches != nil {
-		// matches[1] может быть "invalid user " или "authenticating user "
 		username := matches[2]
 		sourceIP := matches[3]
 
-		// Уменьшаем счетчик активных соединений
-		sessionKey := fmt.Sprintf("%s@%s", username, sourceIP)
-		if _, exists := activeSessions[sessionKey]; exists {
-			delete(activeSessions, sessionKey)
-			metrics.activeConnections.Dec()
-		}
+		fmt.Printf("✓ DETECTED: Connection closed - User: %s, IP: %s\n", username, sourceIP)
 
+		sshActiveConnections.Dec()
 		return
 	}
 
-	// 6. Закрытие сессии (PAM)
-	if matches := sessionClosedRegex.FindStringSubmatch(line); matches != nil {
-		username := matches[1]
-
-		// Уменьшаем счетчик активных соединений
-		for key, session := range activeSessions {
-			if session.Username == username {
-				delete(activeSessions, key)
-				metrics.activeConnections.Dec()
-				break
-			}
-		}
-
-		return
-	}
-
-	// 7. Authentication failure (общий)
-	if matches := authFailureRegex.FindStringSubmatch(line); matches != nil {
-		sourceIP := matches[1]
-
-		// Увеличиваем общий счетчик неудачных попыток
-		metrics.authAttempts.WithLabelValues("unknown", "failed").Inc()
-		metrics.ipLoginAttempts.WithLabelValues(sourceIP).Inc()
-
-		return
-	}
+	// Если дошли сюда и строка содержит sshd, но не распарсилась - логируем
+	fmt.Printf("⚠️  UNPARSED SSH line: %s\n", line)
 }
 
-func cleanupOldEntries() {
-	mu.Lock()
-	defer mu.Unlock()
+// Функция для чтения файла с правильным отслеживанием позиции
+func tailFile(ctx context.Context, filename string) error {
+	log.Printf("Starting to tail file: %s", filename)
 
-	now := time.Now()
-	twentyFourHoursAgo := now.Add(-24 * time.Hour)
+	var file *os.File
+	var err error
+	var position int64 = 0
 
-	// Очищаем старые записи пользователей
-	for user, timestamp := range uniqueUsers24h {
-		if timestamp.Before(twentyFourHoursAgo) {
-			delete(uniqueUsers24h, user)
-			metrics.attemptedUsers.WithLabelValues(user).Set(0)
+	// Открываем файл
+	openFile := func() error {
+		file, err = os.Open(filename)
+		if err != nil {
+			return fmt.Errorf("failed to open file: %v", err)
 		}
+
+		// Получаем размер файла
+		info, err := file.Stat()
+		if err != nil {
+			return fmt.Errorf("failed to stat file: %v", err)
+		}
+
+		// Если файл уменьшился (был перезаписан), начинаем с начала
+		if info.Size() < position {
+			position = 0
+		}
+
+		// Переходим на последнюю позицию
+		_, err = file.Seek(position, 0)
+		if err != nil {
+			return fmt.Errorf("failed to seek: %v", err)
+		}
+
+		return nil
 	}
 
-	// Очищаем старые записи IP
-	for ip, timestamp := range uniqueIPs24h {
-		if timestamp.Before(twentyFourHoursAgo) {
-			delete(uniqueIPs24h, ip)
-			metrics.sourceIPs.DeleteLabelValues(ip, "attacker")
-			metrics.sourceIPs.DeleteLabelValues(ip, "legitimate")
-		}
-	}
-
-	// Обновляем счетчик уникальных атакеров
-	attackerCount := 0
-	for ip := range uniqueIPs24h {
-		if classifyIP(ip) == "public" {
-			attackerCount++
-		}
-	}
-	metrics.uniqueAttackers24h.Set(float64(attackerCount))
-}
-
-func tailLogFile(ctx context.Context, filepath string) error {
-	log.Printf("Starting to monitor log file: %s", filepath)
-
-	file, err := os.Open(filepath)
-	if err != nil {
-		return fmt.Errorf("failed to open log file: %v", err)
+	if err := openFile(); err != nil {
+		return err
 	}
 	defer file.Close()
 
-	// Перемещаемся в конец файла
-	_, err = file.Seek(0, 2)
-	if err != nil {
-		return fmt.Errorf("failed to seek to end of file: %v", err)
-	}
-
-	scanner := bufio.NewScanner(file)
-	var attemptsLastMinute int
-	rateTicker := time.NewTicker(60 * time.Second)
-
-	defer rateTicker.Stop()
-
-	// Горутина для обновления скорости подключений
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-rateTicker.C:
-				mu.Lock()
-				metrics.connectionRate.Set(float64(attemptsLastMinute))
-				attemptsLastMinute = 0
-				mu.Unlock()
-			}
-		}
-	}()
+	reader := bufio.NewReader(file)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		default:
-			if scanner.Scan() {
-				line := scanner.Text()
-				parseSystemdLogLine(line)
-				attemptsLastMinute++
-			} else {
-				// Если достигнут конец файла, ждем
-				time.Sleep(500 * time.Millisecond)
+			// Читаем строку
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				// Если EOF, ждем и продолжаем
+				if err.Error() == "EOF" {
+					time.Sleep(100 * time.Millisecond)
 
-				// Проверяем, не был ли файл переименован/удален
-				if _, err := os.Stat(filepath); os.IsNotExist(err) {
-					log.Printf("Log file %s was removed, trying to reopen", filepath)
-					file.Close()
+					// Проверяем, не был ли файл переименован
+					if _, err := os.Stat(filename); os.IsNotExist(err) {
+						log.Printf("File %s was removed, reopening...", filename)
+						file.Close()
+						time.Sleep(1 * time.Second)
 
-					// Пытаемся переоткрыть файл
-					for i := 0; i < 30; i++ {
-						time.Sleep(2 * time.Second)
-						if newFile, err := os.Open(filepath); err == nil {
-							file = newFile
-							scanner = bufio.NewScanner(file)
-							log.Printf("Successfully reopened log file")
-							break
+						for i := 0; i < 10; i++ {
+							if err := openFile(); err == nil {
+								reader = bufio.NewReader(file)
+								break
+							}
+							time.Sleep(2 * time.Second)
 						}
-						log.Printf("Failed to reopen log file, attempt %d/30", i+1)
 					}
-				} else if err := scanner.Err(); err != nil {
-					log.Printf("Scanner error: %v, reopening file", err)
-					file.Close()
-					if newFile, err := os.Open(filepath); err == nil {
-						file = newFile
-						scanner = bufio.NewScanner(file)
-					}
+
+					// Получаем текущую позицию
+					position, _ = file.Seek(0, 1)
+					continue
 				}
+
+				// Другая ошибка
+				log.Printf("Error reading file: %v", err)
+				time.Sleep(1 * time.Second)
+				continue
 			}
+
+			// Обрабатываем строку
+			if line != "" {
+				processLogLine(strings.TrimSpace(line))
+			}
+
+			// Обновляем позицию
+			position, _ = file.Seek(0, 1)
 		}
 	}
 }
 
-func periodicCleanup(ctx context.Context) {
-	ticker := time.NewTicker(1 * time.Hour)
+// Функция для обновления скорости подключений
+func updateMetrics(ctx context.Context) {
+	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -551,62 +323,107 @@ func periodicCleanup(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cleanupOldEntries()
+			mu.Lock()
+			sshConnectionsPerMinute.Set(float64(connectionsThisMinute))
+			connectionsThisMinute = 0
+			mu.Unlock()
+
+			log.Printf("Metrics updated: connections_per_minute reset")
 		}
 	}
 }
 
 func main() {
-	// Загрузка конфигурации
-	if err := loadConfig("config.yaml"); err != nil {
-		log.Printf("Warning: Could not load config file: %v. Using defaults.", err)
+	logFile := "/var/log/auth.log"
+
+	// Проверяем доступ к файлу
+	if _, err := os.Stat(logFile); err != nil {
+		log.Fatalf("Cannot access log file %s: %v", logFile, err)
 	}
 
-	log.Printf("Starting SSH Monitor")
-	log.Printf("Log file: %s", config.LogPath)
-	log.Printf("Listen address: %s", config.ListenAddr)
-	log.Printf("Log format: %s", config.LogFormat)
-
-	// Инициализация метрик
-	initMetrics()
+	log.Printf("=== SSH Exporter Starting ===")
+	log.Printf("Log file: %s", logFile)
+	log.Printf("Listening on: :9111")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Запуск периодической очистки
-	go periodicCleanup(ctx)
+	// Запускаем обновление метрик
+	go updateMetrics(ctx)
 
-	// Запуск мониторинга лог файла
+	// Запускаем чтение лог файла
 	go func() {
-		if err := tailLogFile(ctx, config.LogPath); err != nil {
+		if err := tailFile(ctx, logFile); err != nil {
 			log.Fatalf("Failed to tail log file: %v", err)
 		}
 	}()
 
-	// Настройка HTTP сервера для Prometheus
+	// HTTP сервер
 	http.Handle("/metrics", promhttp.Handler())
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	})
 
 	http.HandleFunc("/debug", func(w http.ResponseWriter, r *http.Request) {
-		mu.RLock()
-		defer mu.RUnlock()
+		mu.Lock()
+		defer mu.Unlock()
 
-		stats := map[string]interface{}{
-			"unique_users_24h": len(uniqueUsers24h),
-			"unique_ips_24h":   len(uniqueIPs24h),
-			"active_sessions":  len(activeSessions),
+		w.Header().Set("Content-Type", "text/plain")
+
+		fmt.Fprintf(w, "=== SSH Exporter Debug Info ===\n")
+		fmt.Fprintf(w, "Log file: %s\n", logFile)
+		fmt.Fprintf(w, "Unique IP addresses: %d\n", len(uniqueIPs))
+		fmt.Fprintf(w, "Unique users: %d\n", len(uniqueUsers))
+		fmt.Fprintf(w, "Connections this minute: %d\n", connectionsThisMinute)
+
+		fmt.Fprintf(w, "\n=== Recent IPs ===\n")
+		for ip := range uniqueIPs {
+			fmt.Fprintf(w, "- %s\n", ip)
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(stats)
+		fmt.Fprintf(w, "\n=== Recent Users ===\n")
+		for user := range uniqueUsers {
+			fmt.Fprintf(w, "- %s\n", user)
+		}
 	})
 
-	log.Printf("Starting HTTP server on %s", config.ListenAddr)
+	http.HandleFunc("/test", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
 
-	if err := http.ListenAndServe(config.ListenAddr, nil); err != nil {
+		// Тестовая строка из ваших логов
+		testLine := `2025-12-12T11:58:16.007011+00:00 6192149-we09073 sshd[77999]: Failed password for invalid user docker from 206.189.100.189 port 40056 ssh2`
+
+		fmt.Fprintf(w, "Testing regex patterns:\n")
+		fmt.Fprintf(w, "Test line: %s\n\n", testLine)
+
+		if matches := failedPasswordRegex.FindStringSubmatch(testLine); matches != nil {
+			fmt.Fprintf(w, "✓ failedPasswordRegex MATCHED!\n")
+			fmt.Fprintf(w, "  isInvalidUser: '%s'\n", matches[1])
+			fmt.Fprintf(w, "  username: '%s'\n", matches[2])
+			fmt.Fprintf(w, "  sourceIP: '%s'\n", matches[3])
+		} else {
+			fmt.Fprintf(w, "✗ failedPasswordRegex NOT MATCHED\n")
+		}
+
+		fmt.Fprintf(w, "\n---\n")
+
+		// Проверка существования файла
+		if _, err := os.Stat(logFile); err == nil {
+			fmt.Fprintf(w, "✓ Log file exists: %s\n", logFile)
+		} else {
+			fmt.Fprintf(w, "✗ Log file error: %v\n", err)
+		}
+	})
+
+	// Добавляем тестовую метрику чтобы убедиться что Prometheus работает
+	go func() {
+		time.Sleep(2 * time.Second)
+		mu.Lock()
+		sshAuthAttempts.WithLabelValues("test_user", "test_status", "127.0.0.1").Inc()
+		mu.Unlock()
+		log.Printf("Test metric added")
+	}()
+
+	log.Printf("Starting HTTP server on :9111")
+
+	if err := http.ListenAndServe(":9111", nil); err != nil {
 		log.Fatalf("Failed to start HTTP server: %v", err)
 	}
 }
